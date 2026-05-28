@@ -60,6 +60,22 @@ class HTLayoutBase {
     // Release all FBOs (call on hide/teardown).
     void release_all_images();
 
+    // Mark every cell's cached image as needing a refresh. Cheap; the actual
+    // refresh happens on the next render.pre callback.
+    void mark_all_dirty();
+    // Refresh any cells whose dirty flag is set. Called from render.pre.
+    void redraw_dirty();
+
+    // Skip-empty predicate used by build_overview_layout. Returns false if
+    // plugin:hyprtasking:skip_empty is set and the workspace has no windows.
+    // The currently-active workspace on this view's monitor is always shown.
+    bool should_include_workspace(WORKSPACEID ws_id) const;
+
+    // Reconcile workspace_images with overview_layout: new cells get a fresh
+    // dirty image (will be drawn on next render.pre), removed cells get their
+    // FBOs released. Call after build_overview_layout.
+    void reconcile_images();
+
     // Warp the show/hide animations to perc (from closed to open)
     virtual void close_open_lerp(float perc) = 0;
     virtual void on_show(CallbackFun on_complete = nullptr) = 0;

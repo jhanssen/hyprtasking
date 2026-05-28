@@ -5,7 +5,9 @@
 #include <hyprland/src/managers/KeybindManager.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/managers/PointerManager.hpp>
+#include <hyprland/src/managers/SeatManager.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
+#include <hyprland/src/protocols/core/Compositor.hpp>
 
 #include "config.hpp"
 #include "manager.hpp"
@@ -185,6 +187,7 @@ bool HTManager::exit_to_workspace() {
     if (!cursor_view->active || !cursor_view->layout->should_manage_mouse())
         return false;
 
+    clear_translated_focus();
     for (PHTVIEW view : views) {
         if (view == nullptr)
             continue;
@@ -310,5 +313,115 @@ bool HTManager::swipe_end() {
 
     swipe_state = HT_SWIPE_NONE;
     swipe_amt = 0.0;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Pointer redirection into thumbnails (Phase 9)
+// ---------------------------------------------------------------------------
+
+std::optional<Vector2D> HTManager::translate_cursor_for_input(const Vector2D& screen_pos) {
+    const PHLMONITOR monitor = g_pCompositor->getMonitorFromVector(screen_pos);
+    if (monitor == nullptr)
+        return std::nullopt;
+    const PHTVIEW view = get_view_from_monitor(monitor);
+    if (view == nullptr || !view->active || view->closing)
+        return std::nullopt;
+    const WORKSPACEID ws_id = view->layout->get_ws_id_from_global(screen_pos);
+    if (ws_id == WORKSPACE_INVALID) {
+        // Cursor is over the overview background, not inside any thumbnail.
+        // Return a far off-screen position so Hyprland's resolver finds no
+        // window/surface and clears pointer focus — otherwise it would route
+        // to whatever's at the real cursor position on the active workspace.
+        return Vector2D {-1e6, -1e6};
+    }
+    return view->layout->global_to_local_ws_unscaled(screen_pos, ws_id) + monitor->m_position;
+}
+
+void HTManager::clear_translated_focus() {
+    if (translated_focus.active) {
+        // Clear pointer focus so the previously-hovered window stops thinking
+        // the cursor is over it.
+        g_pSeatManager->setPointerFocus(nullptr, {});
+    }
+    translated_focus.active  = false;
+    translated_focus.surface.reset();
+    translated_focus.last_local = {};
+}
+
+bool HTManager::redirect_pointer_motion(const Vector2D& screen_pos, uint32_t time_ms) {
+    const PHLMONITOR monitor = g_pCompositor->getMonitorFromVector(screen_pos);
+    if (monitor == nullptr) {
+        clear_translated_focus();
+        return false;
+    }
+    const PHTVIEW view = get_view_from_monitor(monitor);
+    if (view == nullptr || !view->active || view->closing) {
+        clear_translated_focus();
+        return false;
+    }
+
+    const WORKSPACEID ws_id = view->layout->get_ws_id_from_global(screen_pos);
+    if (ws_id == WORKSPACE_INVALID) {
+        clear_translated_focus();
+        // Eat the motion event: cursor is over the overview background, not
+        // any window. Letting it through would cause Hyprland to evaluate
+        // pointer focus against the real workspace under the cursor (i.e. the
+        // active workspace), which is misleading.
+        return true;
+    }
+
+    // Translate screen pos -> workspace-local pos -> "virtual screen pos as if
+    // we were really on that workspace at its real monitor position".
+    const Vector2D ws_pos =
+        view->layout->global_to_local_ws_unscaled(screen_pos, ws_id) + monitor->m_position;
+
+    // Resolve to a surface. Try a window first; fall back to a layer surface.
+    PHLWINDOW window = g_pCompositor->vectorToWindowUnified(
+        ws_pos,
+        Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING
+    );
+
+    SP<CWLSurfaceResource> surface;
+    Vector2D               surface_local {};
+
+    if (window) {
+        surface = g_pCompositor->vectorWindowToSurface(ws_pos, window, surface_local);
+    } else {
+        std::vector<PHLLSREF> layer_surfaces;
+        PHLLS                 ls = nullptr;
+        surface = g_pCompositor->vectorToLayerSurface(ws_pos, &layer_surfaces, &surface_local, &ls);
+    }
+
+    if (!surface) {
+        clear_translated_focus();
+        return true;
+    }
+
+    g_pSeatManager->setPointerFocus(surface, surface_local);
+    g_pSeatManager->sendPointerMotion(time_ms, surface_local);
+
+    translated_focus.active     = true;
+    translated_focus.surface    = surface;
+    translated_focus.last_local = surface_local;
+    return true;
+}
+
+bool HTManager::redirect_pointer_button(const IPointer::SButtonEvent& e) {
+    if (!translated_focus.active)
+        return false;
+    g_pSeatManager->sendPointerButton(e.timeMs, e.button, e.state);
+    g_pSeatManager->sendPointerFrame();
+    return true;
+}
+
+bool HTManager::redirect_pointer_axis(const IPointer::SAxisEvent& e) {
+    if (!translated_focus.active)
+        return false;
+    g_pSeatManager->sendPointerAxis(
+        e.timeMs, e.axis, e.delta, e.deltaDiscrete, e.deltaDiscrete /*value120 best-effort*/,
+        e.source, e.relativeDirection
+    );
+    g_pSeatManager->sendPointerFrame();
     return true;
 }

@@ -19,12 +19,27 @@ inline CFunctionHook* is_solitary_blocked_hook = nullptr;
 typedef uint32_t (*origIsSolitaryBlocked)(void*, bool);
 inline void* render_window = nullptr;
 
+// CMonitor::addDamage hooks (CBox + pixman_region32 overloads). Used to mark
+// per-cell FBOs dirty when a window damages itself.
+inline CFunctionHook* add_damage_box_hook    = nullptr;
+inline CFunctionHook* add_damage_pixman_hook = nullptr;
+
+// CInputManager::mouseMoveUnified hook — substitutes the cursor position with
+// a thumbnail-translated position when overview is active, so Hyprland's
+// pointer-focus resolver picks the surface beneath the thumbnail.
+inline CFunctionHook* mouse_move_unified_hook = nullptr;
+
 inline std::unique_ptr<HTManager> ht_manager;
 
 // True while we are populating a workspace FBO. Hooks must short-circuit to
 // the original implementation while this is set, otherwise they recurse into
 // the overview render path.
 inline bool ht_refreshing_image = false;
+
+// True while we are intentionally damaging the monitor on behalf of the
+// overview (e.g. to trigger a redraw of the composited screen). Stops our
+// own addDamage hooks from interpreting that as workspace-content damage.
+inline bool ht_blocking_damage  = false;
 
 template<typename... Args>
 inline void fail_exit(const std::format_string<Args...>& fmt, Args... args) {

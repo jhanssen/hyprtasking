@@ -415,3 +415,71 @@ void HTLayoutBase::release_all_images() {
     }
     workspace_images.clear();
 }
+
+bool HTLayoutBase::should_include_workspace(WORKSPACEID ws_id) const {
+    static const auto PSKIP = CConfigValue<Config::INTEGER>("plugin:hyprtasking:skip_empty");
+    if (!*PSKIP)
+        return true;
+
+    // Always show the currently active workspace, even if empty — otherwise
+    // there's no "current" cell to relate other cells to.
+    const auto par_view = ht_manager->get_view_from_id(view_id);
+    if (par_view) {
+        const auto monitor = par_view->get_monitor();
+        if (monitor && monitor->m_activeWorkspace && monitor->m_activeWorkspace->m_id == ws_id)
+            return true;
+    }
+
+    const auto ws = g_pCompositor->getWorkspaceByID(ws_id);
+    if (!ws)
+        return false;
+    return ws->getWindows() > 0;
+}
+
+void HTLayoutBase::reconcile_images() {
+    // Drop FBOs for workspaces no longer in the layout.
+    for (auto it = workspace_images.begin(); it != workspace_images.end();) {
+        if (overview_layout.find(it->first) == overview_layout.end()) {
+            if (it->second.fb)
+                it->second.fb->release();
+            it = workspace_images.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // Add (dirty) entries for new cells. The actual FBO allocation + render
+    // happens lazily inside refresh_image on the next redraw_dirty pass.
+    for (const auto& [ws_id, _] : overview_layout) {
+        if (workspace_images.find(ws_id) == workspace_images.end())
+            workspace_images[ws_id] = HTWorkspaceImage {.dirty = true};
+    }
+}
+
+void HTLayoutBase::mark_all_dirty() {
+    for (auto& [_, image] : workspace_images)
+        image.dirty = true;
+}
+
+void HTLayoutBase::redraw_dirty() {
+    bool any_redrawn = false;
+    for (auto& [ws_id, image] : workspace_images) {
+        if (!image.dirty)
+            continue;
+        refresh_image(ws_id);
+        any_redrawn = true;
+    }
+    if (any_redrawn) {
+        // After per-cell refresh, the active workspace's animation may have
+        // been left in an OUT state by refresh_image. Same restore step that
+        // refresh_all_images does at the end.
+        const PHLMONITOR monitor = get_monitor();
+        if (monitor && monitor->m_activeWorkspace) {
+            monitor->m_activeWorkspace->m_visible = true;
+            g_pDesktopAnimationManager->startAnimation(
+                monitor->m_activeWorkspace,
+                CDesktopAnimationManager::ANIMATION_TYPE_IN,
+                true, true
+            );
+        }
+    }
+}

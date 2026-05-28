@@ -294,11 +294,16 @@ static void hook_render_workspace(
 static bool hook_should_render_window(void* thisptr, PHLWINDOW window, PHLMONITOR monitor) {
     bool ori_result =
         ((should_render_window_t)(should_render_window_hook->m_original))(thisptr, window, monitor);
-    if (ht_manager == nullptr || ht_refreshing_image || !ht_manager->has_active_view())
+    if (ht_manager == nullptr || !ht_manager->has_active_view())
         return ori_result;
     const PHTVIEW view = ht_manager->get_view_from_monitor(monitor);
     if (view == nullptr)
         return ori_result;
+    // Note: we deliberately do NOT short-circuit on ht_refreshing_image here.
+    // While the FBO is being refreshed, we still want the layout's policy
+    // (which excludes e.g. the currently-dragged window) to apply, otherwise
+    // the dragged window gets rendered into the workspace FBO at its original
+    // position AND drawn floating at the cursor — i.e. "renders twice".
     return view->layout->should_render_window(window);
 }
 
@@ -318,6 +323,108 @@ static uint32_t hook_is_solitary_blocked(void* thisptr, bool full) {
     return (*(origIsSolitaryBlocked)is_solitary_blocked_hook->m_original)(thisptr, full);
 }
 
+// Pointer-focus redirection for the overview.
+//
+// Hyprland's CInputManager::mouseMoveUnified evaluates "what surface is under
+// the cursor" using the real cursor position. When the overview is open and
+// the cursor is inside a thumbnail, we want focus to go to the surface beneath
+// that thumbnail. We hook the function and substitute the position via the
+// overridePos parameter.
+typedef void (*orig_mouse_move_unified_t)(void*, uint32_t, bool, bool, std::optional<Vector2D>);
+
+static void hook_mouse_move_unified(
+    void*                   thisptr,
+    uint32_t                time,
+    bool                    refocus,
+    bool                    mouse,
+    std::optional<Vector2D> overridePos
+) {
+    // Substitute cursor position and, if the cursor moved over a different
+    // workspace's thumbnail, change to that workspace (internal=true to skip
+    // animations/focus changes). This makes hover-on-thumbnail effectively the
+    // same as click-to-switch.
+    if (ht_manager != nullptr && !ht_refreshing_image) {
+        const Vector2D   pos     = overridePos.value_or(g_pInputManager->getMouseCoordsInternal());
+        const PHLMONITOR monitor = g_pCompositor->getMonitorFromVector(pos);
+        const PHTVIEW    view    = monitor ? ht_manager->get_view_from_monitor(monitor) : nullptr;
+        if (view && view->active && !view->closing) {
+            const WORKSPACEID ws_id = view->layout->get_ws_id_from_global(pos);
+            if (ws_id == WORKSPACE_INVALID) {
+                overridePos = Vector2D {-1e6, -1e6};
+            } else {
+                const PHLWORKSPACE target_ws = g_pCompositor->getWorkspaceByID(ws_id);
+                if (target_ws && monitor->m_activeWorkspace != target_ws) {
+                    monitor->changeWorkspace(target_ws, true, true, true);
+                }
+                overridePos =
+                    view->layout->global_to_local_ws_unscaled(pos, ws_id) + monitor->m_position;
+            }
+        }
+    }
+
+    ((orig_mouse_move_unified_t)mouse_move_unified_hook->m_original)(
+        thisptr, time, refocus, mouse, overridePos
+    );
+}
+
+// Damage routing for the overview.
+//
+// When a window damages itself, Hyprland calls CMonitor::addDamage with the
+// rect on the *real* screen position. The overview shows that window inside a
+// thumbnail at a completely different position, so the geometric damage region
+// is wrong for the screen. We intercept and instead:
+//   (a) mark every cell on the affected view as dirty
+//   (b) damage the whole monitor (via the public damageMonitor, which our
+//       ht_blocking_damage guard lets pass through to our own region)
+// The next render.pre callback redraws the dirty cells.
+typedef void (*orig_add_damage_box_t)(void*, const CBox&);
+typedef void (*orig_add_damage_pixman_t)(void*, const pixman_region32_t*);
+
+static void hook_add_damage_box(void* thisptr, const CBox& box) {
+    if (ht_manager == nullptr || ht_refreshing_image || ht_blocking_damage) {
+        ((orig_add_damage_box_t)add_damage_box_hook->m_original)(thisptr, box);
+        return;
+    }
+    const auto monitor_self = ((CMonitor*)thisptr)->m_self.lock();
+    const PHTVIEW view = ht_manager->get_view_from_monitor(monitor_self);
+    if (view == nullptr || !view->active || view->closing) {
+        ((orig_add_damage_box_t)add_damage_box_hook->m_original)(thisptr, box);
+        return;
+    }
+    view->layout->mark_all_dirty();
+    // Damage the whole monitor so the screen actually repaints with our new
+    // FBO contents. ht_blocking_damage prevents this from looping back.
+    ht_blocking_damage = true;
+    g_pHyprRenderer->damageMonitor(monitor_self);
+    ht_blocking_damage = false;
+}
+
+static void hook_add_damage_pixman(void* thisptr, const pixman_region32_t* rg) {
+    if (ht_manager == nullptr || ht_refreshing_image || ht_blocking_damage) {
+        ((orig_add_damage_pixman_t)add_damage_pixman_hook->m_original)(thisptr, rg);
+        return;
+    }
+    const auto monitor_self = ((CMonitor*)thisptr)->m_self.lock();
+    const PHTVIEW view = ht_manager->get_view_from_monitor(monitor_self);
+    if (view == nullptr || !view->active || view->closing) {
+        ((orig_add_damage_pixman_t)add_damage_pixman_hook->m_original)(thisptr, rg);
+        return;
+    }
+    view->layout->mark_all_dirty();
+    ht_blocking_damage = true;
+    g_pHyprRenderer->damageMonitor(monitor_self);
+    ht_blocking_damage = false;
+}
+
+static void on_render_pre(PHLMONITOR monitor) {
+    if (ht_manager == nullptr || monitor == nullptr || ht_refreshing_image)
+        return;
+    const PHTVIEW view = ht_manager->get_view_from_monitor(monitor);
+    if (view == nullptr || !view->active || view->closing)
+        return;
+    view->layout->redraw_dirty();
+}
+
 static void on_mouse_button(IPointer::SButtonEvent e, Event::SCallbackInfo& info) {
     if (ht_manager == nullptr)
         return;
@@ -333,23 +440,37 @@ static void on_mouse_button(IPointer::SButtonEvent e, Event::SCallbackInfo& info
 
     if (pressed && e.button == drag_button) {
         info.cancelled = ht_manager->start_window_drag();
-    } else if (!pressed && e.button == drag_button) {
-        info.cancelled = ht_manager->end_window_drag();
-    } else if (pressed && e.button == select_button) {
-        info.cancelled = ht_manager->exit_to_workspace();
+        return;
     }
+    if (!pressed && e.button == drag_button) {
+        info.cancelled = ht_manager->end_window_drag();
+        return;
+    }
+    if (pressed && e.button == select_button) {
+        info.cancelled = ht_manager->exit_to_workspace();
+        return;
+    }
+    // Any other mouse button: let Hyprland deliver to whatever surface is
+    // currently focused (we set that via the mouseMoveUnified hook).
 }
 
 static void on_mouse_move(Vector2D c, Event::SCallbackInfo& info) {
-    if (ht_manager == nullptr)
-        return;
-    info.cancelled = ht_manager->on_mouse_move();
+    // No-op: the mouseMoveUnified hook substitutes the position upstream of
+    // this listener, so by the time Hyprland's pointer-focus resolver runs it
+    // already sees a translated coordinate. We intentionally do NOT cancel the
+    // event here — that would prevent Hyprland from resolving focus at all.
+    (void)c; (void)info;
 }
 
 static void on_mouse_axis(IPointer::SAxisEvent e, Event::SCallbackInfo& info) {
     if (ht_manager == nullptr)
         return;
-    info.cancelled = ht_manager->on_mouse_axis(e.delta);
+    // Layout gets first crack (e.g. linear may scroll its strip).
+    if (ht_manager->on_mouse_axis(e.delta)) {
+        info.cancelled = true;
+        return;
+    }
+    // Otherwise let Hyprland deliver to the focused surface naturally.
 }
 
 static void on_swipe_begin(IPointer::SSwipeBeginEvent e, Event::SCallbackInfo& info) {
@@ -476,6 +597,40 @@ static void init_functions() {
     Log::logger->log(LOG, "[Hyprtasking] Attempting hook {}", FNS4[0].signature);
     success = is_solitary_blocked_hook->hook() && success;
 
+    // CMonitor::addDamage(const pixman_region32_t*) and CMonitor::addDamage(const CBox&)
+    // Mangled symbols are stable; hyprexpo uses the same lookups.
+    static auto FNS5 = HyprlandAPI::findFunctionsByName(
+        PHANDLE, "_ZN8CMonitor9addDamageEPK15pixman_region32"
+    );
+    if (FNS5.empty())
+        fail_exit("No CMonitor::addDamage(pixman_region32_t*)");
+    add_damage_pixman_hook =
+        HyprlandAPI::createFunctionHook(PHANDLE, FNS5[0].address, (void*)hook_add_damage_pixman);
+    Log::logger->log(LOG, "[Hyprtasking] Attempting hook {}", FNS5[0].signature);
+    success = add_damage_pixman_hook->hook() && success;
+
+    static auto FNS6 = HyprlandAPI::findFunctionsByName(
+        PHANDLE, "_ZN8CMonitor9addDamageERKN9Hyprutils4Math4CBoxE"
+    );
+    if (FNS6.empty())
+        fail_exit("No CMonitor::addDamage(CBox&)");
+    add_damage_box_hook =
+        HyprlandAPI::createFunctionHook(PHANDLE, FNS6[0].address, (void*)hook_add_damage_box);
+    Log::logger->log(LOG, "[Hyprtasking] Attempting hook {}", FNS6[0].signature);
+    success = add_damage_box_hook->hook() && success;
+
+    // CInputManager::mouseMoveUnified — substitute cursor position for input
+    // routing while overview is active.
+    static auto FNS7 = HyprlandAPI::findFunctionsByName(
+        PHANDLE, "_ZN13CInputManager16mouseMoveUnifiedEjbbSt8optionalIN9Hyprutils4Math8Vector2DEE"
+    );
+    if (FNS7.empty())
+        fail_exit("No CInputManager::mouseMoveUnified");
+    mouse_move_unified_hook =
+        HyprlandAPI::createFunctionHook(PHANDLE, FNS7[0].address, (void*)hook_mouse_move_unified);
+    Log::logger->log(LOG, "[Hyprtasking] Attempting hook {}", FNS7[0].signature);
+    success = mouse_move_unified_hook->hook() && success;
+
     if (!success)
         fail_exit("Failed initializing hooks");
 }
@@ -499,6 +654,8 @@ static void register_callbacks() {
     static auto P10 = Event::bus()->m_events.config.reloaded.listen(on_config_reloaded);
     static auto P11 = Event::bus()->m_events.monitor.added.listen(register_monitors);
     static auto P12 = Event::bus()->m_events.monitor.removed.listen(on_monitor_removed);
+
+    static auto P13 = Event::bus()->m_events.render.pre.listen(on_render_pre);
 }
 
 
@@ -546,13 +703,17 @@ static void init_config() {
     addConfigValue(CStringValue, "layout", "layout", "grid");
 
     // general
-    addConfigValue(CIntValue, "bg_color", "background color", 0x000000FF);
+    // Dark, opaque default. The previous value (0x000000FF) was alpha=0,
+    // blue=FF which after stripA() produced solid blue — the README's stated
+    // default of 0xFF111111 is what we expect here.
+    addConfigValue(CIntValue, "bg_color", "background color", 0xFF111111);
     addConfigValue(CFloatValue, "gap_size", "gap size", 8.f);
 
     addConfigValue(CFloatValue, "border_size", "border size", 4.f);
     addConfigValue(CIntValue, "exit_on_hovered", "exit on hovered", 0);
     addConfigValue(CIntValue, "warp_on_move_window", "warp on move window", 1);
     addConfigValue(CIntValue, "close_overview_on_reload", "close overview on reload", 1);
+    addConfigValue(CIntValue, "skip_empty", "hide workspaces with no windows from the overview", 0);
 
     addConfigValue(CIntValue, "drag_button", "drag button", BTN_LEFT);
     addConfigValue(CIntValue, "select_button", "select button", BTN_RIGHT);

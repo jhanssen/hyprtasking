@@ -22,6 +22,15 @@ class HTLayoutGrid: public HTLayoutBase {
     std::unordered_map<WORKSPACEID, HTGridSlot> ws_slot_cache;
     std::unordered_map<long long, WORKSPACEID> slot_ws_cache;
 
+    // Effective grid shape used by calculate_ws_box. With skip_empty=0 these
+    // match config grid:rows/grid:cols. With skip_empty=1 they're recomputed
+    // each build_overview_layout to fit the visible workspaces tightly
+    // (cols = ceil(sqrt(N)), rows = ceil(N/cols)).
+    int effective_rows = 0;
+    int effective_cols = 0;
+
+    void recompute_effective_shape();
+
     static long long pack_slot(int layer, int x, int y);
 
   public:

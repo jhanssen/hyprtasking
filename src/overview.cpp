@@ -93,6 +93,7 @@ void HTView::show(bool recalculate) {
     // list must exist (workspace ids), but the per-cell boxes don't matter for
     // the FBO — they are full monitor pixel-size.
     layout->build_overview_layout(HT_VIEW_OPENED);
+    layout->reconcile_images();
     layout->refresh_all_images();
 
     Cursor::overrideController->setOverride("left_ptr", Cursor::CURSOR_OVERRIDE_UNKNOWN);

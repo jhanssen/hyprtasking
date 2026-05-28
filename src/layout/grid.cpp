@@ -328,7 +328,10 @@ void HTLayoutGrid::on_show(CallbackFun on_complete) {
     if (monitor == nullptr)
         return;
 
-    *scale = calculate_ws_box(0, 0, HT_VIEW_OPENED).w / monitor->m_transformedSize.x; // 1 / ROWS
+    // Ensure the open-animation scale matches the current visible-workspace
+    // count when skip_empty is on.
+    recompute_effective_shape();
+    *scale = calculate_ws_box(0, 0, HT_VIEW_OPENED).w / monitor->m_transformedSize.x;
     // Offset for the whole grid of workspaces
     *offset = {0, 0};
 }
@@ -370,27 +373,16 @@ void HTLayoutGrid::on_move(WORKSPACEID old_id, WORKSPACEID new_id, CallbackFun o
 }
 
 bool HTLayoutGrid::should_render_window(PHLWINDOW window) {
-    bool ori_result = HTLayoutBase::should_render_window(window);
+    if (window == nullptr)
+        return HTLayoutBase::should_render_window(window);
 
-    const PHLMONITOR monitor = get_monitor();
-    if (window == nullptr || monitor == nullptr)
-        return ori_result;
-
+    // Don't render the dragged window into its workspace's FBO — it's drawn
+    // live as a floating overlay via render_window_at_box.
     const SP<Layout::ITarget> target = g_layoutManager->dragController()->target();
     if (target != nullptr && window == target->window())
         return false;
 
-    PHLWORKSPACE workspace = window->m_workspace;
-    if (workspace == nullptr)
-        return false;
-
-    CBox window_box = get_global_window_box(window, window->workspaceID());
-    if (window_box.empty())
-        return false;
-    if (window_box.intersection(monitor->logicalBox()).empty())
-        return false;
-
-    return ori_result;
+    return HTLayoutBase::should_render_window(window);
 }
 
 float HTLayoutGrid::drag_window_scale() {
@@ -422,6 +414,44 @@ void HTLayoutGrid::init_position() {
     scale->setValueAndWarp(1.f);
 }
 
+void HTLayoutGrid::recompute_effective_shape() {
+    static const auto PSKIP = CConfigValue<Config::INTEGER>("plugin:hyprtasking:skip_empty");
+
+    const int CFG_ROWS = HTConfig::value<Config::INTEGER>("grid:rows");
+    const int CFG_COLS = HTConfig::value<Config::INTEGER>("grid:cols");
+
+    if (!*PSKIP) {
+        effective_rows = CFG_ROWS;
+        effective_cols = CFG_COLS;
+        return;
+    }
+
+    // Count workspaces that would pass the skip_empty filter for this view's
+    // current layer.
+    int visible = 0;
+    for (int y = 0; y < CFG_ROWS; y++) {
+        for (int x = 0; x < CFG_COLS; x++) {
+            const WORKSPACEID ws_id = slot_workspace(layer, x, y);
+            if (ws_id == WORKSPACE_INVALID)
+                continue;
+            if (!should_include_workspace(ws_id))
+                continue;
+            visible++;
+        }
+    }
+    if (visible <= 0) {
+        // Shouldn't happen — should_include_workspace always returns true for
+        // the active workspace — but be safe.
+        effective_rows = 1;
+        effective_cols = 1;
+        return;
+    }
+    effective_cols = (int)std::ceil(std::sqrt((double)visible));
+    if (effective_cols <= 0)
+        effective_cols = 1;
+    effective_rows = (visible + effective_cols - 1) / effective_cols;
+}
+
 CBox HTLayoutGrid::calculate_ws_box(int x, int y, HTViewStage stage) {
     const PHLMONITOR monitor = get_monitor();
     if (monitor == nullptr)
@@ -431,8 +461,11 @@ CBox HTLayoutGrid::calculate_ws_box(int x, int y, HTViewStage stage) {
     if (monitor->m_transformedSize.x < 1 || monitor->m_transformedSize.y < 1)
         return {};
 
-    const int ROWS = HTConfig::value<Config::INTEGER>("grid:rows");
-    const int COLS = HTConfig::value<Config::INTEGER>("grid:cols");
+    // Use the effective grid shape (compact when skip_empty=1).
+    // Fall back to config values if recompute_effective_shape hasn't run yet
+    // (first calls during init_position before build_overview_layout).
+    const int ROWS = effective_rows > 0 ? effective_rows : HTConfig::value<Config::INTEGER>("grid:rows");
+    const int COLS = effective_cols > 0 ? effective_cols : HTConfig::value<Config::INTEGER>("grid:cols");
     const int GAPS_USE_ASPECT_RATIO = HTConfig::value<Config::INTEGER>("grid:gaps_use_aspect_ratio");
     const float GAP_SIZE = HTConfig::value<Config::FLOAT>("gap_size") * monitor->m_scale;
     const Vector2D gaps = {
@@ -479,21 +512,52 @@ void HTLayoutGrid::build_overview_layout(HTViewStage stage) {
     if (monitor == nullptr)
         return;
 
-    const int ROWS = HTConfig::value<Config::INTEGER>("grid:rows");
-    const int COLS = HTConfig::value<Config::INTEGER>("grid:cols");
+    static const auto PSKIP = CConfigValue<Config::INTEGER>("plugin:hyprtasking:skip_empty");
+
+    const int CFG_ROWS = HTConfig::value<Config::INTEGER>("grid:rows");
+    const int CFG_COLS = HTConfig::value<Config::INTEGER>("grid:cols");
 
     const PHLMONITOR last_monitor = Desktop::focusState()->monitor();
     Desktop::focusState()->rawMonitorFocus(monitor);
 
+    // Update effective grid shape (compact when skip_empty=1).
+    recompute_effective_shape();
+
     overview_layout.clear();
-    for (int y = 0; y < ROWS; y++) {
-        for (int x = 0; x < COLS; x++) {
-            const WORKSPACEID ws_id = slot_workspace(layer, x, y);
-            if (ws_id == WORKSPACE_INVALID)
-                continue;
-            CBox ws_box = calculate_ws_box(x, y, stage);
+
+    if (!*PSKIP) {
+        // Original behaviour: position cells at their config-slot coordinates.
+        for (int y = 0; y < CFG_ROWS; y++) {
+            for (int x = 0; x < CFG_COLS; x++) {
+                const WORKSPACEID ws_id = slot_workspace(layer, x, y);
+                if (ws_id == WORKSPACE_INVALID)
+                    continue;
+                CBox ws_box = calculate_ws_box(x, y, stage);
+                ws_box.round();
+                overview_layout[ws_id] = HTWorkspace {x, y, ws_box};
+            }
+        }
+    } else {
+        // skip_empty: collect visible workspaces in slot-order, then re-place
+        // them tightly into a compact grid of effective_rows x effective_cols.
+        std::vector<WORKSPACEID> visible_ids;
+        visible_ids.reserve((size_t)CFG_ROWS * CFG_COLS);
+        for (int y = 0; y < CFG_ROWS; y++) {
+            for (int x = 0; x < CFG_COLS; x++) {
+                const WORKSPACEID ws_id = slot_workspace(layer, x, y);
+                if (ws_id == WORKSPACE_INVALID)
+                    continue;
+                if (!should_include_workspace(ws_id))
+                    continue;
+                visible_ids.push_back(ws_id);
+            }
+        }
+        for (size_t i = 0; i < visible_ids.size(); i++) {
+            const int cx = (int)(i % (size_t)effective_cols);
+            const int cy = (int)(i / (size_t)effective_cols);
+            CBox ws_box  = calculate_ws_box(cx, cy, stage);
             ws_box.round();
-            overview_layout[ws_id] = HTWorkspace {x, y, ws_box};
+            overview_layout[visible_ids[i]] = HTWorkspace {cx, cy, ws_box};
         }
     }
 
@@ -533,6 +597,7 @@ void HTLayoutGrid::render() {
 
     // Recompute cell boxes in current animation state.
     build_overview_layout(HT_VIEW_ANIMATING);
+    reconcile_images();
 
     const PHLWORKSPACE start_workspace = monitor->m_activeWorkspace;
     const CBox         global_mon_box {monitor->m_position, monitor->m_transformedSize};

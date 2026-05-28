@@ -10,7 +10,7 @@ class HTLayoutLinear: public HTLayoutBase {
     PHLANIMVAR<float> blur_strength;
     PHLANIMVAR<float> dim_opacity;
 
-    bool rendering_standard_ws;
+    bool rendering_standard_ws = false;
 
   public:
     HTLayoutLinear(VIEWID view_id);

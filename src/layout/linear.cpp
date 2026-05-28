@@ -288,11 +288,16 @@ void HTLayoutLinear::build_overview_layout(HTViewStage stage) {
             continue;
         if (workspace->m_isSpecialWorkspace)
             continue;
+        if (!should_include_workspace(workspace->m_id))
+            continue;
         monitor_workspaces.push_back(workspace->m_id);
     }
     std::sort(monitor_workspaces.begin(), monitor_workspaces.end());
 
-    WORKSPACEID big_id = monitor_workspaces.back();
+    // "big_id" is the synthetic next-available workspace slot at the end of
+    // the strip. Always keep it: it's the affordance to create a new workspace
+    // from the overview.
+    WORKSPACEID big_id = monitor_workspaces.empty() ? 1 : monitor_workspaces.back() + 1;
     while (g_pCompositor->getWorkspaceByID(big_id) != nullptr)
         big_id++;
     monitor_workspaces.push_back(big_id);
@@ -373,6 +378,7 @@ void HTLayoutLinear::render() {
 
     // 4. Per-cell thumbnails + borders.
     build_overview_layout(HT_VIEW_ANIMATING);
+    reconcile_images();
 
     const CBox global_mon_box {monitor->m_position, monitor->m_transformedSize};
     for (const auto& [ws_id, ws_layout] : overview_layout) {
