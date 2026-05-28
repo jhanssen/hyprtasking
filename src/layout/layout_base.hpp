@@ -103,11 +103,9 @@ class HTLayoutBase {
     virtual void init_position();
     // Populate overview_layout as if the overview was at a given stage
     virtual void build_overview_layout(HTViewStage stage);
-    // Render the overview
-    virtual void render();
-
-    // Prevent simplification from happening in the plugin, remove all clear pass objects
-    void post_render();
+    // Render the overview. Subclasses must implement (push their cells, borders,
+    // dragged window etc. into g_pHyprRenderer->m_renderPass).
+    virtual void render() = 0;
 
     PHLMONITOR get_monitor();
     WORKSPACEID get_ws_id_from_global(Vector2D pos);

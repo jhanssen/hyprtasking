@@ -24,7 +24,6 @@
 
 #include "config.hpp"
 #include "config/ConfigManager.hpp"
-#include "fbo_test.hpp"
 #include "globals.hpp"
 #include "layout/grid.hpp"
 #include "overview.hpp"
@@ -256,20 +255,6 @@ DISPATCHER(killhovered) {
     return wrap(closeWindow());
 }
 
-DISPATCHER(fbo_test) {
-    const auto status = ht_fbo_test();
-    const bool ok = status.rfind("ok", 0) == 0;
-    HyprlandAPI::addNotification(
-        PHANDLE,
-        "[ht fbo_test] " + status,
-        ok ? CHyprColor{0.2, 0.8, 0.2, 1.0} : CHyprColor{0.9, 0.2, 0.2, 1.0},
-        5000
-    );
-    if (ok)
-        return {.success = true};
-    return {.success = false, .error = status};
-}
-
 static void hook_render_workspace(
     void* thisptr,
     PHLMONITOR monitor,
@@ -305,22 +290,6 @@ static bool hook_should_render_window(void* thisptr, PHLWINDOW window, PHLMONITO
     // the dragged window gets rendered into the workspace FBO at its original
     // position AND drawn floating at the cursor — i.e. "renders twice".
     return view->layout->should_render_window(window);
-}
-
-static uint32_t hook_is_solitary_blocked(void* thisptr, bool full) {
-    if (ht_refreshing_image)
-        return (*(origIsSolitaryBlocked)is_solitary_blocked_hook->m_original)(thisptr, full);
-
-    PHTVIEW view = ht_manager->get_view_from_cursor();
-    if (view == nullptr) {
-        Log::logger->log(Log::ERR, "[Hyprtasking] View is nullptr in hook_is_solitary_blocked");
-        return (*(origIsSolitaryBlocked)is_solitary_blocked_hook->m_original)(thisptr, full);
-    }
-
-    if (view->active || view->navigating) {
-        return CMonitor::SC_UNKNOWN;
-    }
-    return (*(origIsSolitaryBlocked)is_solitary_blocked_hook->m_original)(thisptr, full);
 }
 
 // Pointer-focus redirection for the overview.
@@ -588,15 +557,6 @@ static void init_functions() {
         fail_exit("No renderWindow");
     render_window = FNS3[0].address;
 
-    static auto FNS4 = HyprlandAPI::findFunctionsByName(PHANDLE, "isSolitaryBlocked");
-    if (FNS4.empty())
-        fail_exit("No isSolitaryBlocked");
-
-    is_solitary_blocked_hook =
-        HyprlandAPI::createFunctionHook(PHANDLE, FNS4[0].address, (void*)hook_is_solitary_blocked);
-    Log::logger->log(LOG, "[Hyprtasking] Attempting hook {}", FNS4[0].signature);
-    success = is_solitary_blocked_hook->hook() && success;
-
     // CMonitor::addDamage(const pixman_region32_t*) and CMonitor::addDamage(const CBox&)
     // Mangled symbols are stable; hyprexpo uses the same lookups.
     static auto FNS5 = HyprlandAPI::findFunctionsByName(
@@ -687,7 +647,6 @@ static void add_dispatchers() {
     add_dispatcher(killhovered);
     add_dispatcher(setlayer);
     add_dispatcher(setlayerwindow);
-    add_dispatcher(fbo_test);
     HyprlandAPI::addLuaFunction(PHANDLE, "hyprtasking", "is_active", lua_is_active); \
 }
 

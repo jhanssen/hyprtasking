@@ -197,30 +197,15 @@ bool HTLayoutLinear::should_manage_mouse() {
 }
 
 bool HTLayoutLinear::should_render_window(PHLWINDOW window) {
-    bool ori_result = HTLayoutBase::should_render_window(window);
+    if (window == nullptr)
+        return HTLayoutBase::should_render_window(window);
 
-    const PHLMONITOR monitor = get_monitor();
-    if (window == nullptr || monitor == nullptr)
-        return ori_result;
-
+    // Don't render the dragged window into its workspace's FBO.
     const SP<Layout::ITarget> target = g_layoutManager->dragController()->target();
     if (target != nullptr && window == target->window())
         return false;
 
-    if (rendering_standard_ws)
-        return ori_result;
-
-    PHLWORKSPACE workspace = window->m_workspace;
-    if (workspace == nullptr)
-        return false;
-
-    CBox window_box = get_global_window_box(window, window->workspaceID());
-    if (window_box.empty())
-        return false;
-    if (window_box.intersection(monitor->logicalBox()).empty())
-        return false;
-
-    return ori_result;
+    return HTLayoutBase::should_render_window(window);
 }
 
 float HTLayoutLinear::drag_window_scale() {

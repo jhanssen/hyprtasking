@@ -7,8 +7,6 @@
 
 #include "overview.hpp"
 
-class CWLSurfaceResource;
-
 class HTManager {
   public:
     HTManager();
@@ -36,36 +34,11 @@ class HTManager {
     bool on_mouse_move();
     bool on_mouse_axis(double delta);
 
-    // ---- Pointer event passthrough into thumbnails (Phase 9) ----
-    //
-    // When the overview is active and the cursor is inside a thumbnail's
-    // content area, we redirect pointer focus and motion/button/axis events
-    // to the underlying surface inside that thumbnail's workspace, using
-    // workspace-local coordinates. The cursor itself stays at its real screen
-    // position. Returns true if the event was consumed (caller should cancel).
-    bool redirect_pointer_motion(const Vector2D& screen_pos, uint32_t time_ms);
-    bool redirect_pointer_button(const IPointer::SButtonEvent& e);
-    bool redirect_pointer_axis(const IPointer::SAxisEvent& e);
-
-    // Forget any cached translated pointer focus (call on overview hide).
-    void clear_translated_focus();
-
     // If overview is active and screen_pos is inside a thumbnail, return the
     // virtual screen position (i.e. what Hyprland should think the cursor is
     // pointing at, in real workspace coordinates). nullopt means "leave alone".
+    // Used by the mouseMoveUnified hook in main.cpp.
     std::optional<Vector2D> translate_cursor_for_input(const Vector2D& screen_pos);
-
-  private:
-    struct TranslatedFocus {
-        bool                       active = false;
-        WP<CWLSurfaceResource>     surface;
-        // Most recent surface-local coord, used as a fallback if motion hasn't
-        // updated between events.
-        Vector2D                   last_local {};
-    };
-    TranslatedFocus translated_focus;
-
-  public:
 
     enum swipe_state_t {
         HT_SWIPE_OPEN,

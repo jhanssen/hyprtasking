@@ -99,7 +99,6 @@ void HTManager::show_all_views() {
 }
 
 void HTManager::hide_all_views() {
-    clear_translated_focus();
     for (PHTVIEW view : views) {
         if (view == nullptr)
             continue;

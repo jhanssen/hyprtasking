@@ -12,7 +12,6 @@
 #include <hyprland/src/render/Framebuffer.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
-#include <hyprland/src/render/pass/ClearPassElement.hpp>
 #undef private
 #undef protected
 
@@ -21,10 +20,7 @@
 #include <GLES3/gl3.h>
 #include <drm_fourcc.h>
 
-using Hyprutils::Utils::CScopeGuard;
-
 #include "../globals.hpp"
-#include "../pass/pass_element.hpp"
 #include "../types.hpp"
 #include "layout_base.hpp"
 
@@ -85,25 +81,6 @@ void HTLayoutBase::init_position() {
 
 void HTLayoutBase::build_overview_layout(HTViewStage stage) {
     ;
-}
-
-void HTLayoutBase::render() {
-    CClearPassElement::SClearData data;
-    data.color = CHyprColor {0};
-    g_pHyprRenderer->m_renderPass.add(makeUnique<CClearPassElement>(data));
-}
-
-const std::string CLEAR_PASS_ELEMENT_NAME = "CClearPassElement";
-
-void HTLayoutBase::post_render() {
-    bool first = true;
-    std::erase_if(g_pHyprRenderer->m_renderPass.m_passElements, [&first](const auto& e) {
-        bool res = e->element->passName() == CLEAR_PASS_ELEMENT_NAME && !first;
-        first = false;
-        return res;
-    });
-    g_pHyprRenderer->m_renderPass.add(makeUnique<HTPassElement>());
-    // g_pHyprOpenGL->setDamage(CRegion {CBox {0, 0, INT32_MAX, INT32_MAX}});
 }
 
 PHLMONITOR HTLayoutBase::get_monitor() {
