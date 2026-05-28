@@ -420,36 +420,54 @@ void HTLayoutGrid::recompute_effective_shape() {
     const int CFG_ROWS = HTConfig::value<Config::INTEGER>("grid:rows");
     const int CFG_COLS = HTConfig::value<Config::INTEGER>("grid:cols");
 
-    if (!*PSKIP) {
+    const int prev_rows = effective_rows;
+    const int prev_cols = effective_cols;
+
+    // During a drag, fall back to the full configured grid so the user has
+    // every slot to drop into, regardless of skip_empty.
+    const bool dragging = (bool)g_layoutManager->dragController()->target();
+
+    if (!*PSKIP || dragging) {
         effective_rows = CFG_ROWS;
         effective_cols = CFG_COLS;
-        return;
-    }
-
-    // Count workspaces that would pass the skip_empty filter for this view's
-    // current layer.
-    int visible = 0;
-    for (int y = 0; y < CFG_ROWS; y++) {
-        for (int x = 0; x < CFG_COLS; x++) {
-            const WORKSPACEID ws_id = slot_workspace(layer, x, y);
-            if (ws_id == WORKSPACE_INVALID)
-                continue;
-            if (!should_include_workspace(ws_id))
-                continue;
-            visible++;
+    } else {
+        // Count workspaces that would pass the skip_empty filter for this view's
+        // current layer.
+        int visible = 0;
+        for (int y = 0; y < CFG_ROWS; y++) {
+            for (int x = 0; x < CFG_COLS; x++) {
+                const WORKSPACEID ws_id = slot_workspace(layer, x, y);
+                if (ws_id == WORKSPACE_INVALID)
+                    continue;
+                if (!should_include_workspace(ws_id))
+                    continue;
+                visible++;
+            }
+        }
+        if (visible <= 0) {
+            // Shouldn't happen — should_include_workspace always returns true
+            // for the active workspace — but be safe.
+            effective_rows = 1;
+            effective_cols = 1;
+        } else {
+            effective_cols = (int)std::ceil(std::sqrt((double)visible));
+            if (effective_cols <= 0)
+                effective_cols = 1;
+            effective_rows = (visible + effective_cols - 1) / effective_cols;
         }
     }
-    if (visible <= 0) {
-        // Shouldn't happen — should_include_workspace always returns true for
-        // the active workspace — but be safe.
-        effective_rows = 1;
-        effective_cols = 1;
-        return;
+
+    // If the shape changed while the overview is open, re-target the open
+    // animation scale so the cells animate to their new size (e.g. 1×2 → 1×1
+    // when a workspace gets destroyed mid-drag).
+    if ((prev_rows != effective_rows || prev_cols != effective_cols) && prev_rows > 0) {
+        const PHLMONITOR monitor = get_monitor();
+        if (monitor && monitor->m_transformedSize.x > 0) {
+            const float new_scale =
+                calculate_ws_box(0, 0, HT_VIEW_OPENED).w / monitor->m_transformedSize.x;
+            *scale = new_scale;
+        }
     }
-    effective_cols = (int)std::ceil(std::sqrt((double)visible));
-    if (effective_cols <= 0)
-        effective_cols = 1;
-    effective_rows = (visible + effective_cols - 1) / effective_cols;
 }
 
 CBox HTLayoutGrid::calculate_ws_box(int x, int y, HTViewStage stage) {

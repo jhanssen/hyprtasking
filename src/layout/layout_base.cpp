@@ -15,10 +15,13 @@
 #undef private
 #undef protected
 
+#include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprutils/math/Region.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
 #include <GLES3/gl3.h>
 #include <drm_fourcc.h>
+
+#include "src/layout/target/Target.hpp"
 
 #include "../globals.hpp"
 #include "../types.hpp"
@@ -409,14 +412,22 @@ bool HTLayoutBase::should_include_workspace(WORKSPACEID ws_id) const {
     if (!*PSKIP)
         return true;
 
-    // Always show the currently active workspace, even if empty — otherwise
-    // there's no "current" cell to relate other cells to.
+    // Always show the currently active workspace, even if empty.
     const auto par_view = ht_manager->get_view_from_id(view_id);
     if (par_view) {
         const auto monitor = par_view->get_monitor();
         if (monitor && monitor->m_activeWorkspace && monitor->m_activeWorkspace->m_id == ws_id)
             return true;
     }
+
+    // During a drag, show every configured slot (even ones whose workspace
+    // doesn't exist yet) so the user has somewhere to drop. Hyprland reaps
+    // empty workspaces immediately when their last window leaves; without
+    // this branch, the source workspace would disappear out from under the
+    // drag. The end_window_drag path already calls createNewWorkspace when
+    // dropping on a nonexistent workspace ID.
+    if (g_layoutManager->dragController()->target())
+        return true;
 
     const auto ws = g_pCompositor->getWorkspaceByID(ws_id);
     if (!ws)
