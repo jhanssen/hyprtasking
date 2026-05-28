@@ -1,13 +1,27 @@
 #include <any>
 #include <sstream>
 
-#define private public
+#define private   public
+#define protected public
+#include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/config/ConfigManager.hpp>
 #include <hyprland/src/desktop/DesktopTypes.hpp>
+#include <hyprland/src/helpers/Monitor.hpp>
+#include <hyprland/src/managers/animation/DesktopAnimationManager.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
+#include <hyprland/src/render/Framebuffer.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/pass/ClearPassElement.hpp>
 #undef private
+#undef protected
+
+#include <hyprutils/math/Region.hpp>
+#include <hyprutils/utils/ScopeGuard.hpp>
+#include <GLES3/gl3.h>
+#include <drm_fourcc.h>
+
+using Hyprutils::Utils::CScopeGuard;
 
 #include "../globals.hpp"
 #include "../pass/pass_element.hpp"
@@ -204,4 +218,182 @@ Vector2D HTLayoutBase::local_ws_scaled_to_global(Vector2D pos, WORKSPACEID works
 
     pos /= monitor->m_scale;
     return local_ws_unscaled_to_global(pos, workspace_id);
+}
+
+// ---------------------------------------------------------------------------
+// FBO cache (Phase 1)
+//
+// Each cell in overview_layout owns an offscreen framebuffer sized to the
+// monitor's pixel size. refresh_image() opens a fake render pass targeting the
+// FBO, temporarily swaps the monitor's active workspace, and calls the original
+// renderWorkspace through the existing hook so Hyprland's normal per-window
+// rendering path executes against the cell's workspace.
+//
+// Phase 1: only populated/freed. Not yet consumed by the render path.
+// ---------------------------------------------------------------------------
+
+static uint32_t ht_drm_format_for_monitor(PHLMONITOR monitor) {
+    // Match hyprexpo: prefer the monitor's alpha-capable format when available,
+    // fall back to ABGR8888.
+    const auto alphaFormat =
+        NFormatUtils::alphaFormat(monitor->m_output->state->state().drmFormat);
+    return alphaFormat == 0 ? DRM_FORMAT_ABGR8888 : alphaFormat;
+}
+
+static bool ht_ensure_fbo(
+    HTLayoutBase::HTWorkspaceImage& image,
+    PHLMONITOR monitor
+) {
+    const Vector2D wanted = monitor->m_pixelSize;
+    if (!image.fb)
+        image.fb = g_pHyprRenderer->createFB("ht_workspace");
+    if (!image.fb)
+        return false;
+    if (image.fb->m_size != wanted) {
+        image.fb->release();
+        if (!image.fb->alloc((int)wanted.x, (int)wanted.y, ht_drm_format_for_monitor(monitor)))
+            return false;
+        image.last_size = wanted;
+    }
+    // Required: shadow/CM shader reads currentFB->imageDescription() unconditionally.
+    // Without this, Hyprland segfaults in renderRoundedShadow.
+    // See Hyprland's own makeSnapshot pattern (src/render/Renderer.cpp).
+    image.fb->setImageDescription(monitor->workBufferImageDescription());
+    return true;
+}
+
+static void refresh_image_impl(
+    HTLayoutBase&     layout,
+    WORKSPACEID       ws_id,
+    PHLMONITOR        monitor,
+    HTLayoutBase::HTWorkspaceImage& image
+);
+
+void HTLayoutBase::refresh_image(WORKSPACEID ws_id) {
+    const PHLMONITOR monitor = get_monitor();
+    if (monitor == nullptr)
+        return;
+
+    auto it = workspace_images.find(ws_id);
+    if (it == workspace_images.end())
+        it = workspace_images.emplace(ws_id, HTWorkspaceImage {}).first;
+
+    HTWorkspaceImage& image = it->second;
+
+    try {
+        refresh_image_impl(*this, ws_id, monitor, image);
+    } catch (const std::exception& e) {
+        Log::logger->log(Log::ERR, "[Hyprtasking] refresh_image ws {} threw: {}", ws_id, e.what());
+        // Make sure the recursion guard isn't left set on an unexpected throw
+        // path. The CScopeGuard inside refresh_image_impl SHOULD have unwound it
+        // already, but defensively reset.
+        ht_refreshing_image = false;
+    } catch (...) {
+        Log::logger->log(Log::ERR, "[Hyprtasking] refresh_image ws {} threw unknown", ws_id);
+        ht_refreshing_image = false;
+    }
+}
+
+static void refresh_image_impl(
+    HTLayoutBase&     /*layout*/,
+    WORKSPACEID       ws_id,
+    PHLMONITOR        monitor,
+    HTLayoutBase::HTWorkspaceImage& image
+) {
+
+    Render::GL::g_pHyprOpenGL->makeEGLCurrent();
+
+    if (!ht_ensure_fbo(image, monitor)) {
+        Log::logger->log(Log::ERR, "[Hyprtasking] ensure_fbo failed for ws {}", ws_id);
+        return;
+    }
+
+    const PHLWORKSPACE workspace = g_pCompositor->getWorkspaceByID(ws_id);
+
+    // Save state we are about to mutate.
+    const PHLWORKSPACE saved_active         = monitor->m_activeWorkspace;
+    const PHLWORKSPACE saved_special        = monitor->m_activeSpecialWorkspace;
+    const bool         saved_block_feedback = g_pHyprRenderer->m_bBlockSurfaceFeedback;
+    const bool         saved_active_visible = saved_active ? saved_active->m_visible : false;
+
+    // Recursion guard: while set, our hooks pass through to original. This is
+    // critical because renderWorkspace and friends below will fire our hooks
+    // recursively otherwise.
+    const bool saved_refreshing = ht_refreshing_image;
+    ht_refreshing_image         = true;
+
+    CScopeGuard restore([&] {
+        // Restore everything we touched, in any exit path.
+        if (saved_active) {
+            monitor->m_activeWorkspace = saved_active;
+            saved_active->m_visible    = saved_active_visible;
+        }
+        monitor->m_activeSpecialWorkspace        = saved_special;
+        g_pHyprRenderer->m_bBlockSurfaceFeedback = saved_block_feedback;
+        ht_refreshing_image                      = saved_refreshing;
+    });
+
+    g_pHyprRenderer->m_bBlockSurfaceFeedback = true;
+    if (saved_special)
+        monitor->m_activeSpecialWorkspace.reset();
+    if (saved_active)
+        saved_active->m_visible = false;
+
+    const CBox monbox {0, 0, monitor->m_pixelSize.x, monitor->m_pixelSize.y};
+    CRegion    fakeDamage {0, 0, INT16_MAX, INT16_MAX};
+    // Use the same begin form as hyprexpo (full overload with explicit
+    // RENDER_MODE_FULL_FAKE) rather than the beginFullFakeRender shortcut, in
+    // case they dispatch through different internal setup paths.
+    const bool began = g_pHyprRenderer
+                           ->beginRender(monitor, fakeDamage, Render::RENDER_MODE_FULL_FAKE,
+                                         nullptr, image.fb);
+    if (!began) {
+        Log::logger->log(Log::ERR, "[Hyprtasking] beginRender failed for ws {}", ws_id);
+        return;
+    }
+
+    glClearColor(0.f, 0.f, 0.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (workspace) {
+        monitor->m_activeWorkspace = workspace;
+        workspace->m_visible       = true;
+        g_pDesktopAnimationManager->startAnimation(
+            workspace, CDesktopAnimationManager::ANIMATION_TYPE_IN, true, true
+        );
+
+        // Call the public renderWorkspace directly. Our hook short-circuits to
+        // the original when ht_refreshing_image is set, so this is equivalent
+        // to calling render_workspace_hook->m_original but doesn't depend on
+        // the hook being installed.
+        g_pHyprRenderer->renderWorkspace(monitor, workspace, Time::steadyNow(), monbox);
+
+        workspace->m_visible = false;
+        g_pDesktopAnimationManager->startAnimation(
+            workspace, CDesktopAnimationManager::ANIMATION_TYPE_OUT, false, true
+        );
+    } else {
+        // No workspace for this id — render with null workspace renders layers only.
+        g_pHyprRenderer->renderWorkspace(monitor, workspace, Time::steadyNow(), monbox);
+    }
+
+    g_pHyprRenderer->m_renderData.blockScreenShader = true;
+    g_pHyprRenderer->endRender();
+
+    image.dirty = false;
+}
+
+void HTLayoutBase::refresh_all_images() {
+    // overview_layout must already be populated by the caller.
+    for (const auto& [ws_id, _] : overview_layout)
+        refresh_image(ws_id);
+}
+
+void HTLayoutBase::release_all_images() {
+    Render::GL::g_pHyprOpenGL->makeEGLCurrent();
+    for (auto& [_, image] : workspace_images) {
+        if (image.fb)
+            image.fb->release();
+    }
+    workspace_images.clear();
 }

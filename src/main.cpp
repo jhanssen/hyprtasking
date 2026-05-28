@@ -24,6 +24,7 @@
 
 #include "config.hpp"
 #include "config/ConfigManager.hpp"
+#include "fbo_test.hpp"
 #include "globals.hpp"
 #include "layout/grid.hpp"
 #include "overview.hpp"
@@ -255,6 +256,20 @@ DISPATCHER(killhovered) {
     return wrap(closeWindow());
 }
 
+DISPATCHER(fbo_test) {
+    const auto status = ht_fbo_test();
+    const bool ok = status.rfind("ok", 0) == 0;
+    HyprlandAPI::addNotification(
+        PHANDLE,
+        "[ht fbo_test] " + status,
+        ok ? CHyprColor{0.2, 0.8, 0.2, 1.0} : CHyprColor{0.9, 0.2, 0.2, 1.0},
+        5000
+    );
+    if (ok)
+        return {.success = true};
+    return {.success = false, .error = status};
+}
+
 static void hook_render_workspace(
     void* thisptr,
     PHLMONITOR monitor,
@@ -262,7 +277,7 @@ static void hook_render_workspace(
     const Time::steady_tp& now,
     const CBox& geometry
 ) {
-    if (ht_manager == nullptr) {
+    if (ht_manager == nullptr || ht_refreshing_image) {
         ((render_workspace_t)(render_workspace_hook
                                   ->m_original))(thisptr, monitor, workspace, now, geometry);
         return;
@@ -279,7 +294,7 @@ static void hook_render_workspace(
 static bool hook_should_render_window(void* thisptr, PHLWINDOW window, PHLMONITOR monitor) {
     bool ori_result =
         ((should_render_window_t)(should_render_window_hook->m_original))(thisptr, window, monitor);
-    if (ht_manager == nullptr || !ht_manager->has_active_view())
+    if (ht_manager == nullptr || ht_refreshing_image || !ht_manager->has_active_view())
         return ori_result;
     const PHTVIEW view = ht_manager->get_view_from_monitor(monitor);
     if (view == nullptr)
@@ -288,10 +303,13 @@ static bool hook_should_render_window(void* thisptr, PHLWINDOW window, PHLMONITO
 }
 
 static uint32_t hook_is_solitary_blocked(void* thisptr, bool full) {
+    if (ht_refreshing_image)
+        return (*(origIsSolitaryBlocked)is_solitary_blocked_hook->m_original)(thisptr, full);
+
     PHTVIEW view = ht_manager->get_view_from_cursor();
     if (view == nullptr) {
         Log::logger->log(Log::ERR, "[Hyprtasking] View is nullptr in hook_is_solitary_blocked");
-        (*(origIsSolitaryBlocked)is_solitary_blocked_hook->m_original)(thisptr, full);
+        return (*(origIsSolitaryBlocked)is_solitary_blocked_hook->m_original)(thisptr, full);
     }
 
     if (view->active || view->navigating) {
@@ -512,6 +530,7 @@ static void add_dispatchers() {
     add_dispatcher(killhovered);
     add_dispatcher(setlayer);
     add_dispatcher(setlayerwindow);
+    add_dispatcher(fbo_test);
     HyprlandAPI::addLuaFunction(PHANDLE, "hyprtasking", "is_active", lua_is_active); \
 }
 

@@ -89,6 +89,12 @@ void HTView::show(bool recalculate) {
     }
     layout->on_show();
 
+    // Phase 1: populate per-workspace FBOs once on show. The layout's cell
+    // list must exist (workspace ids), but the per-cell boxes don't matter for
+    // the FBO — they are full monitor pixel-size.
+    layout->build_overview_layout(HT_VIEW_OPENED);
+    layout->refresh_all_images();
+
     Cursor::overrideController->setOverride("left_ptr", Cursor::CURSOR_OVERRIDE_UNKNOWN);
 
     g_pHyprRenderer->damageMonitor(monitor);
@@ -112,6 +118,9 @@ void HTView::hide(bool exit_on_mouse) {
     layout->on_hide([this](auto self) {
         active = false;
         closing = false;
+        // Phase 1: free the FBOs once the close animation completes.
+        if (layout)
+            layout->release_all_images();
     });
 
     Cursor::overrideController->unsetOverride(Cursor::CURSOR_OVERRIDE_UNKNOWN);

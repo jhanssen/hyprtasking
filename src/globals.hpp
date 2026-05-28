@@ -21,6 +21,11 @@ inline void* render_window = nullptr;
 
 inline std::unique_ptr<HTManager> ht_manager;
 
+// True while we are populating a workspace FBO. Hooks must short-circuit to
+// the original implementation while this is set, otherwise they recurse into
+// the overview render path.
+inline bool ht_refreshing_image = false;
+
 template<typename... Args>
 inline void fail_exit(const std::format_string<Args...>& fmt, Args... args) {
     std::string err_string =

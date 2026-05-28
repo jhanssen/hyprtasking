@@ -3,6 +3,7 @@
 #include <hyprland/src/SharedDefs.hpp>
 #include <hyprland/src/desktop/DesktopTypes.hpp>
 #include <hyprland/src/helpers/AnimatedVariable.hpp>
+#include <hyprland/src/render/Framebuffer.hpp>
 #include <hyprutils/math/Box.hpp>
 #include <unordered_map>
 
@@ -36,8 +37,28 @@ class HTLayoutBase {
         CBox box;
     };
 
+    // Cached offscreen render of a workspace for the overview. Allocated lazily
+    // at monitor pixel size and refreshed on damage. See src/render/fbo_cache.cpp.
+    struct HTWorkspaceImage {
+        SP<Render::IFramebuffer> fb;
+        Vector2D                 last_size;
+        bool                     dirty = true;
+    };
+
     virtual CBox calculate_ws_box(int x, int y, HTViewStage stage) = 0;
     std::unordered_map<WORKSPACEID, HTWorkspace> overview_layout;
+
+    // Per-workspace FBOs. Phase 1: populated and freed but not yet consumed
+    // by the render path.
+    std::unordered_map<WORKSPACEID, HTWorkspaceImage> workspace_images;
+
+    // Allocate/refresh all FBOs needed for the current overview_layout, and
+    // render their workspace contents into them. Safe to call from outside a
+    // render pass (opens its own fake passes).
+    void refresh_all_images();
+    void refresh_image(WORKSPACEID ws_id);
+    // Release all FBOs (call on hide/teardown).
+    void release_all_images();
 
     // Warp the show/hide animations to perc (from closed to open)
     virtual void close_open_lerp(float perc) = 0;

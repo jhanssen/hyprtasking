@@ -33,6 +33,15 @@ dependencies = [
   dependency('xkbcommon'),
 ]
 
+lua_dep = dependency('lua', required: false)
+if not lua_dep.found()
+  lua_dep = dependency('lua5.4', required: false)
+endif
+if not lua_dep.found()
+  lua_dep = dependency('lua5.3')
+endif
+dependencies += lua_dep
+
 if get_option('local_include')
   incdir += include_directories('include')
   incdir += include_directories('include/hyprland/protocols')
