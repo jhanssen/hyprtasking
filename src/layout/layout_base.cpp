@@ -387,6 +387,24 @@ void HTLayoutBase::refresh_all_images() {
     // overview_layout must already be populated by the caller.
     for (const auto& [ws_id, _] : overview_layout)
         refresh_image(ws_id);
+
+    // Restore the originally-active workspace's animation to "fully in". Each
+    // refresh_image call drove an ANIMATION_TYPE_OUT on its target cell, and
+    // we don't undo that per-cell because the cells aren't supposed to be
+    // visible in Hyprland's normal flow. But the *currently active* workspace
+    // *is* expected to be visible immediately after the overview closes (and
+    // also if the user right-clicks to switch to a different workspace and
+    // Hyprland starts animating from this one). Without this, the active
+    // workspace stays at alpha=0 / off-screen until something else kicks it.
+    const PHLMONITOR monitor = get_monitor();
+    if (monitor && monitor->m_activeWorkspace) {
+        monitor->m_activeWorkspace->m_visible = true;
+        g_pDesktopAnimationManager->startAnimation(
+            monitor->m_activeWorkspace,
+            CDesktopAnimationManager::ANIMATION_TYPE_IN,
+            true, true
+        );
+    }
 }
 
 void HTLayoutBase::release_all_images() {

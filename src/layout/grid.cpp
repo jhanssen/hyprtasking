@@ -18,6 +18,7 @@
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/pass/BorderPassElement.hpp>
 #include <hyprland/src/render/pass/RectPassElement.hpp>
+#include <hyprland/src/render/pass/TexPassElement.hpp>
 #include <hyprutils/math/Vector2D.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
 
@@ -501,8 +502,8 @@ void HTLayoutGrid::build_overview_layout(HTViewStage stage) {
 }
 
 void HTLayoutGrid::render() {
-    HTLayoutBase::render();
-    CScopeGuard x([this] { post_render(); });
+    // Phase 2: composite cached per-workspace FBOs into the screen pass.
+    // Each cell becomes a CTexPassElement + optional CBorderPassElement.
 
     const PHTVIEW par_view = ht_manager->get_view_from_id(view_id);
     if (par_view == nullptr)
@@ -511,151 +512,81 @@ void HTLayoutGrid::render() {
     if (monitor == nullptr)
         return;
 
-    static auto PACTIVECOL = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
+    static auto PACTIVECOL   = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
     static auto PINACTIVECOL = CConfigValue<Config::IComplexConfigValue>("general:col.inactive_border");
 
-    auto* const ACTIVECOL = (Config::CGradientValueData*)(PACTIVECOL.ptr());
+    auto* const ACTIVECOL   = (Config::CGradientValueData*)(PACTIVECOL.ptr());
     auto* const INACTIVECOL = (Config::CGradientValueData*)(PINACTIVECOL.ptr());
 
     const float BORDERSIZE = HTConfig::value<Config::FLOAT>("border_size");
-
-    const auto time = Time::steadyNow();
-
+    const auto  time       = Time::steadyNow();
 
     g_pHyprRenderer->damageMonitor(monitor);
-    g_pHyprRenderer->m_renderData.pMonitor->m_blurFBShouldRender = true;
-    CBox monitor_box = {{0, 0}, monitor->m_transformedSize};
 
-    CRectPassElement::SRectData data;
-    data.color = CHyprColor {HTConfig::value<Config::INTEGER>("bg_color")}.stripA();
-    data.box = monitor_box;
-    g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(data));
+    // Background fill across the whole monitor.
+    {
+        CRectPassElement::SRectData data;
+        data.color = CHyprColor {HTConfig::value<Config::INTEGER>("bg_color")}.stripA();
+        data.box   = CBox {{0, 0}, monitor->m_transformedSize};
+        g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(data));
+    }
 
-    // Do a dance with active workspaces: Hyprland will only properly render the
-    // current active one so make the workspace active before rendering it, etc
-    const PHLWORKSPACE start_workspace = monitor->m_activeWorkspace;
-
-    g_pDesktopAnimationManager->startAnimation(
-        start_workspace,
-        CDesktopAnimationManager::ANIMATION_TYPE_OUT,
-        false,
-        true
-    );
-    start_workspace->m_visible = false;
-
+    // Recompute cell boxes in current animation state.
     build_overview_layout(HT_VIEW_ANIMATING);
 
-    CBox global_mon_box = {monitor->m_position, monitor->m_transformedSize};
-    for (const auto& [ws_id, ws_layout] : overview_layout) {
-        // Skip if the box is empty
+    const PHLWORKSPACE start_workspace = monitor->m_activeWorkspace;
+    const CBox         global_mon_box {monitor->m_position, monitor->m_transformedSize};
+
+    // Iterate cells, push textured-quad + border per cell. Defer the
+    // currently-active cell so it draws last (so the dragged window appears on
+    // top of it cleanly).
+    auto push_cell = [&](WORKSPACEID ws_id, const HTWorkspace& ws_layout) {
         if (ws_layout.box.width < 0.01 || ws_layout.box.height < 0.01)
-            continue;
+            return;
 
-        // Could be nullptr, in which we render only layers
-        const PHLWORKSPACE workspace = g_pCompositor->getWorkspaceByID(ws_id);
+        const CBox global_box {ws_layout.box.pos() + monitor->m_position, ws_layout.box.size()};
+        if (global_box.copy().expand(BORDERSIZE).intersection(global_mon_box).empty())
+            return;
 
-        // renderModif translation used by renderWorkspace is weird so need
-        // to scale the translation up as well. Geometry is also calculated from pixel size and not transformed size??
-        CBox render_box = {{ws_layout.box.pos() / scale->value()}, ws_layout.box.size()};
-        if (monitor->m_transform % 2 == 1)
-            std::swap(render_box.w, render_box.h);
-
-        // render active one last
-        if (workspace == start_workspace && start_workspace != nullptr)
-            continue;
-
-        CBox global_box = {ws_layout.box.pos() + monitor->m_position, ws_layout.box.size()};
-        if (global_box.expand(BORDERSIZE).intersection(global_mon_box).empty())
-            continue;
-
-        const Config::CGradientValueData border_col =
-            monitor->m_activeWorkspace->m_id == ws_id ? *ACTIVECOL : *INACTIVECOL;
-        CBox border_box = ws_layout.box;
-
-        CBorderPassElement::SBorderData data;
-        data.box = border_box;
-        data.grad1 = border_col;
-        data.borderSize = BORDERSIZE;
-
-        if (workspace != nullptr) {
-            monitor->m_activeWorkspace = workspace;
-            g_pDesktopAnimationManager->startAnimation(
-                workspace,
-                CDesktopAnimationManager::ANIMATION_TYPE_IN,
-                false,
-                true
-            );
-            workspace->m_visible = true;
-
-            ((render_workspace_t)(render_workspace_hook->m_original))(
-                g_pHyprRenderer.get(),
-                monitor,
-                workspace,
-                time,
-                render_box
-            );
-
-            g_pDesktopAnimationManager->startAnimation(
-                workspace,
-                CDesktopAnimationManager::ANIMATION_TYPE_OUT,
-                false,
-                true
-            );
-            workspace->m_visible = false;
-        } else {
-            // If pWorkspace is null, then just render the layers
-            ((render_workspace_t)(render_workspace_hook->m_original))(
-                g_pHyprRenderer.get(),
-                monitor,
-                workspace,
-                time,
-                render_box
-            );
+        // Texture from the cached FBO. May be missing if refresh hasn't run
+        // yet (e.g., first frame after a layer change).
+        auto img_it = workspace_images.find(ws_id);
+        if (img_it != workspace_images.end() && img_it->second.fb) {
+            const auto tex = img_it->second.fb->getTexture();
+            if (tex) {
+                CTexPassElement::SRenderData td {};
+                td.tex      = tex;
+                td.box      = ws_layout.box;
+                td.a        = 1.f;
+                td.blurA    = 1.f;
+                td.overallA = 1.f;
+                td.damage   = CRegion {0, 0, INT16_MAX, INT16_MAX};
+                g_pHyprRenderer->m_renderPass.add(makeUnique<CTexPassElement>(std::move(td)));
+            }
         }
-        g_pHyprRenderer->m_renderPass.add(makeUnique<CBorderPassElement>(data));
+
+        CBorderPassElement::SBorderData bd;
+        bd.box        = ws_layout.box;
+        bd.grad1      = (start_workspace && start_workspace->m_id == ws_id) ? *ACTIVECOL : *INACTIVECOL;
+        bd.borderSize = BORDERSIZE;
+        g_pHyprRenderer->m_renderPass.add(makeUnique<CBorderPassElement>(bd));
+    };
+
+    // All non-active cells first.
+    for (const auto& [ws_id, ws_layout] : overview_layout) {
+        if (start_workspace && ws_id == start_workspace->m_id)
+            continue;
+        push_cell(ws_id, ws_layout);
+    }
+    // Then the active cell, so its border (and any window we render later)
+    // sit on top.
+    if (start_workspace) {
+        auto it = overview_layout.find(start_workspace->m_id);
+        if (it != overview_layout.end())
+            push_cell(it->first, it->second);
     }
 
-    monitor->m_activeWorkspace = start_workspace;
-    g_pDesktopAnimationManager->startAnimation(
-        start_workspace,
-        CDesktopAnimationManager::ANIMATION_TYPE_IN,
-        false,
-        true
-    );
-    start_workspace->m_visible = true;
-
-    // Render active workspace last so the dragging window is always on top when let go of
-    if (start_workspace != nullptr && overview_layout.count(start_workspace->m_id)) {
-        CBox ws_box = overview_layout[start_workspace->m_id].box;
-        // make sure box is not empty
-        if (ws_box.width > 0.01 && ws_box.height > 0.01) {
-            // renderModif translation used by renderWorkspace is weird so need
-            // to scale the translation up as well. Geometry is also calculated from pixel size and not transformed size??
-            CBox render_box = {{ws_box.pos() / scale->value()}, ws_box.size()};
-            if (monitor->m_transform % 2 == 1)
-                std::swap(render_box.w, render_box.h);
-
-            const Config::CGradientValueData border_col =
-                monitor->m_activeWorkspace->m_id == start_workspace->m_id ? *ACTIVECOL
-                                                                          : *INACTIVECOL;
-            CBox border_box = ws_box;
-
-            CBorderPassElement::SBorderData data;
-            data.box = border_box;
-            data.grad1 = border_col;
-            data.borderSize = BORDERSIZE;
-
-            ((render_workspace_t)(render_workspace_hook->m_original))(
-                g_pHyprRenderer.get(),
-                monitor,
-                start_workspace,
-                time,
-                render_box
-            );
-            g_pHyprRenderer->m_renderPass.add(makeUnique<CBorderPassElement>(data));
-        }
-    }
-
+    // Dragged window (live; not from FBO).
     const PHTVIEW cursor_view = ht_manager->get_view_from_cursor();
     if (cursor_view == nullptr)
         return;
@@ -666,7 +597,7 @@ void HTLayoutGrid::render() {
     if (dragged_window == nullptr)
         return;
     const Vector2D mouse_coords = g_pInputManager->getMouseCoordsInternal();
-    const CBox window_box = dragged_window->getWindowMainSurfaceBox()
+    const CBox     window_box   = dragged_window->getWindowMainSurfaceBox()
                                 .translate(-mouse_coords)
                                 .scale(cursor_view->layout->drag_window_scale())
                                 .translate(mouse_coords);

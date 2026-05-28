@@ -12,6 +12,7 @@
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/render/pass/BorderPassElement.hpp>
 #include <hyprland/src/render/pass/RectPassElement.hpp>
+#include <hyprland/src/render/pass/TexPassElement.hpp>
 #include <hyprutils/math/Box.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
 #include <ranges>
@@ -303,8 +304,9 @@ void HTLayoutLinear::build_overview_layout(HTViewStage stage) {
 }
 
 void HTLayoutLinear::render() {
-    HTLayoutBase::render();
-    CScopeGuard x([this] { post_render(); });
+    // Phase 2: linear renders the active workspace full-screen as background,
+    // a dim/blur overlay on top, and the thumbnail strip above that. All from
+    // cached FBO textures.
 
     const PHTVIEW par_view = ht_manager->get_view_from_id(view_id);
     if (par_view == nullptr)
@@ -313,158 +315,97 @@ void HTLayoutLinear::render() {
     if (monitor == nullptr)
         return;
 
-    static auto PACTIVECOL = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
+    static auto PACTIVECOL   = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
     static auto PINACTIVECOL = CConfigValue<Config::IComplexConfigValue>("general:col.inactive_border");
 
-    auto* const ACTIVECOL = (Config::CGradientValueData*)(PACTIVECOL.ptr());
+    auto* const ACTIVECOL   = (Config::CGradientValueData*)(PACTIVECOL.ptr());
     auto* const INACTIVECOL = (Config::CGradientValueData*)(PINACTIVECOL.ptr());
 
     const float BORDERSIZE = HTConfig::value<Config::FLOAT>("border_size");
-    const float HEIGHT = HTConfig::value<Config::FLOAT>("linear:height") * monitor->m_scale;
+    const float HEIGHT     = HTConfig::value<Config::FLOAT>("linear:height") * monitor->m_scale;
 
     const auto time = Time::steadyNow();
 
-
     g_pHyprRenderer->damageMonitor(monitor);
-    g_pHyprRenderer->m_renderData.pMonitor->m_blurFBShouldRender = true;
 
-    // Do a dance with active workspaces: Hyprland will only properly render the
-    // current active one so make the workspace active before rendering it, etc
     const PHLWORKSPACE start_workspace = monitor->m_activeWorkspace;
-    g_pDesktopAnimationManager->startAnimation(
-        start_workspace,
-        CDesktopAnimationManager::ANIMATION_TYPE_OUT,
-        false,
-        true
-    );
-    start_workspace->m_visible = false;
+    const CBox         mon_box {0, 0, monitor->m_transformedSize.x, monitor->m_transformedSize.y};
 
-    const PHLWORKSPACE big_ws = monitor->m_activeWorkspace;
-
-    rendering_standard_ws = true;
-    monitor->m_activeWorkspace = big_ws;
-    g_pDesktopAnimationManager->startAnimation(
-        start_workspace,
-        CDesktopAnimationManager::ANIMATION_TYPE_IN,
-        false,
-        true
-    );
-    big_ws->m_visible = true;
-
-    // use pixel size for geometry
-    CBox mon_box = {{0, 0}, monitor->m_pixelSize};
-    // Render the current workspace on the screen
-    ((render_workspace_t)(render_workspace_hook->m_original))(
-        g_pHyprRenderer.get(),
-        monitor,
-        big_ws,
-        time,
-        mon_box
-    );
-
-    // add blur/dim over the original workspace
-    CRectPassElement::SRectData blur_data;
-    blur_data.color = CHyprColor(0, 0, 0, dim_opacity->value());
-    blur_data.box = mon_box;
-    blur_data.blur = (bool)HTConfig::value<Config::INTEGER>("linear:blur");
-    blur_data.blurA = blur_strength->value();
-    g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(blur_data));
-
-    g_pDesktopAnimationManager->startAnimation(
-        start_workspace,
-        CDesktopAnimationManager::ANIMATION_TYPE_OUT,
-        false,
-        true
-    );
-    big_ws->m_visible = false;
-    rendering_standard_ws = false;
-
-    CBox view_box = {
-        {0.f, calculate_y(monitor->m_transformedSize.y, view_offset->value(), HEIGHT)},
-        {(float)monitor->m_transformedSize.x, (float)HEIGHT}
-    };
-
-    CRectPassElement::SRectData data;
-    data.color = CHyprColor {HTConfig::value<Config::INTEGER>("bg_color")}.stripA();
-    data.box = view_box;
-    g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(data));
-
-    build_overview_layout(HT_VIEW_ANIMATING);
-
-    CBox global_mon_box = {monitor->m_position, monitor->m_transformedSize};
-    for (const auto& [ws_id, ws_layout] : overview_layout) {
-        // Could be nullptr, in which we render only layers
-        const PHLWORKSPACE workspace = g_pCompositor->getWorkspaceByID(ws_id);
-
-        // renderModif translation used by renderWorkspace is weird so need
-        // to scale the translation up as well. Geometry is also calculated from pixel size and not transformed size??
-        CBox render_box = {
-            {ws_layout.box.pos() / (ws_layout.box.w / monitor->m_transformedSize.x)},
-            ws_layout.box.size()
-        };
-        if (monitor->m_transform % 2 == 1)
-            std::swap(render_box.w, render_box.h);
-
-        CBox global_box = {ws_layout.box.pos() + monitor->m_position, ws_layout.box.size()};
-        if (global_box.intersection(global_mon_box).empty())
-            continue;
-
-        const Config::CGradientValueData border_col = workspace == big_ws ? *ACTIVECOL : *INACTIVECOL;
-        CBox border_box = ws_layout.box;
-
-        CBorderPassElement::SBorderData data;
-        data.box = border_box;
-        data.grad1 = border_col;
-        data.borderSize = BORDERSIZE;
-        g_pHyprRenderer->m_renderPass.add(makeUnique<CBorderPassElement>(data));
-
-        if (workspace != nullptr) {
-            monitor->m_activeWorkspace = workspace;
-            g_pDesktopAnimationManager->startAnimation(
-                workspace,
-                CDesktopAnimationManager::ANIMATION_TYPE_IN,
-                false,
-                true
-            );
-            workspace->m_visible = true;
-
-            ((render_workspace_t)(render_workspace_hook->m_original))(
-                g_pHyprRenderer.get(),
-                monitor,
-                workspace,
-                time,
-                render_box
-            );
-
-            g_pDesktopAnimationManager->startAnimation(
-                workspace,
-                CDesktopAnimationManager::ANIMATION_TYPE_OUT,
-                false,
-                true
-            );
-            workspace->m_visible = false;
-        } else {
-            // If pWorkspace is null, then just render the layers
-            ((render_workspace_t)(render_workspace_hook->m_original))(
-                g_pHyprRenderer.get(),
-                monitor,
-                workspace,
-                time,
-                render_box
-            );
+    // 1. Full-screen background: the active workspace's cached FBO.
+    if (start_workspace) {
+        auto it = workspace_images.find(start_workspace->m_id);
+        if (it != workspace_images.end() && it->second.fb) {
+            const auto tex = it->second.fb->getTexture();
+            if (tex) {
+                CTexPassElement::SRenderData td {};
+                td.tex      = tex;
+                td.box      = mon_box;
+                td.a        = 1.f;
+                td.blurA    = 1.f;
+                td.overallA = 1.f;
+                td.damage   = CRegion {0, 0, INT16_MAX, INT16_MAX};
+                g_pHyprRenderer->m_renderPass.add(makeUnique<CTexPassElement>(std::move(td)));
+            }
         }
     }
 
-    monitor->m_activeWorkspace = start_workspace;
-    g_pDesktopAnimationManager->startAnimation(
-        start_workspace,
-        CDesktopAnimationManager::ANIMATION_TYPE_IN,
-        false,
-        true
-    );
-    start_workspace->m_visible = true;
+    // 2. Dim + optional blur overlay on top of the background workspace.
+    {
+        CRectPassElement::SRectData blur_data;
+        blur_data.color = CHyprColor(0, 0, 0, dim_opacity->value());
+        blur_data.box   = mon_box;
+        blur_data.blur  = (bool)HTConfig::value<Config::INTEGER>("linear:blur");
+        blur_data.blurA = blur_strength->value();
+        g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(blur_data));
+    }
 
-    // Render dragged window at mouse cursor
+    // 3. The thumbnail strip background.
+    {
+        CBox view_box {
+            0.f, calculate_y(monitor->m_transformedSize.y, view_offset->value(), HEIGHT),
+            (float)monitor->m_transformedSize.x, (float)HEIGHT
+        };
+        CRectPassElement::SRectData data;
+        data.color = CHyprColor {HTConfig::value<Config::INTEGER>("bg_color")}.stripA();
+        data.box   = view_box;
+        g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(data));
+    }
+
+    // 4. Per-cell thumbnails + borders.
+    build_overview_layout(HT_VIEW_ANIMATING);
+
+    const CBox global_mon_box {monitor->m_position, monitor->m_transformedSize};
+    for (const auto& [ws_id, ws_layout] : overview_layout) {
+        if (ws_layout.box.width < 0.01 || ws_layout.box.height < 0.01)
+            continue;
+
+        const CBox global_box {ws_layout.box.pos() + monitor->m_position, ws_layout.box.size()};
+        if (global_box.intersection(global_mon_box).empty())
+            continue;
+
+        auto img_it = workspace_images.find(ws_id);
+        if (img_it != workspace_images.end() && img_it->second.fb) {
+            const auto tex = img_it->second.fb->getTexture();
+            if (tex) {
+                CTexPassElement::SRenderData td {};
+                td.tex      = tex;
+                td.box      = ws_layout.box;
+                td.a        = 1.f;
+                td.blurA    = 1.f;
+                td.overallA = 1.f;
+                td.damage   = CRegion {0, 0, INT16_MAX, INT16_MAX};
+                g_pHyprRenderer->m_renderPass.add(makeUnique<CTexPassElement>(std::move(td)));
+            }
+        }
+
+        CBorderPassElement::SBorderData bd;
+        bd.box        = ws_layout.box;
+        bd.grad1      = (start_workspace && start_workspace->m_id == ws_id) ? *ACTIVECOL : *INACTIVECOL;
+        bd.borderSize = BORDERSIZE;
+        g_pHyprRenderer->m_renderPass.add(makeUnique<CBorderPassElement>(bd));
+    }
+
+    // 5. Dragged window (live).
     const PHTVIEW cursor_view = ht_manager->get_view_from_cursor();
     if (cursor_view == nullptr)
         return;
@@ -477,7 +418,7 @@ void HTLayoutLinear::render() {
     if (dragged_window == nullptr)
         return;
     const Vector2D mouse_coords = g_pInputManager->getMouseCoordsInternal();
-    const CBox window_box = dragged_window->getWindowMainSurfaceBox()
+    const CBox     window_box   = dragged_window->getWindowMainSurfaceBox()
                                 .translate(-mouse_coords)
                                 .scale(cursor_view->layout->drag_window_scale())
                                 .translate(mouse_coords);
