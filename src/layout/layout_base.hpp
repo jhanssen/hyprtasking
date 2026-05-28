@@ -24,7 +24,7 @@ class HTLayoutBase {
     using CallbackFun = Hyprutils::Animation::CBaseAnimatedVariable::CallbackFun;
 
     HTLayoutBase(VIEWID new_view_id);
-    virtual ~HTLayoutBase() = default;
+    virtual ~HTLayoutBase();
 
     VIEWID get_view_id() const { return view_id; }
 

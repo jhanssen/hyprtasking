@@ -28,6 +28,13 @@ HTLayoutBase::HTLayoutBase(VIEWID new_view_id) : view_id(new_view_id) {
     ;
 }
 
+HTLayoutBase::~HTLayoutBase() {
+    // Release any cached FBOs while we still have a valid GL context. Without
+    // makeEGLCurrent the underlying GL resources would leak.
+    if (!workspace_images.empty())
+        release_all_images();
+}
+
 void HTLayoutBase::on_move_swipe(Vector2D delta) {
     ;
 }

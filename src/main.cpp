@@ -621,6 +621,18 @@ static void register_callbacks() {
     static auto P12 = Event::bus()->m_events.monitor.removed.listen(on_monitor_removed);
 
     static auto P13 = Event::bus()->m_events.render.pre.listen(on_render_pre);
+
+    // Mark all view caches dirty on monitor layout changes (resolution,
+    // position, count). ht_ensure_fbo will reallocate to the new pixel size on
+    // the next refresh.
+    static auto P14 = Event::bus()->m_events.monitor.layoutChanged.listen([] {
+        if (ht_manager == nullptr)
+            return;
+        for (const auto& view : ht_manager->views) {
+            if (view && view->layout)
+                view->layout->mark_all_dirty();
+        }
+    });
 }
 
 
