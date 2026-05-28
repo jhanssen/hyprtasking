@@ -39,6 +39,12 @@ inline bool ht_refreshing_image = false;
 // own addDamage hooks from interpreting that as workspace-content damage.
 inline bool ht_blocking_damage  = false;
 
+// True while the plugin is internally warping the cursor (e.g. during drop
+// cleanup in end_window_drag). Stops Phase 9's mouseMoveUnified hook from
+// treating the warp as a real hover, which would otherwise switch workspaces
+// to whatever thumbnail the warped position lands in.
+inline bool ht_internal_warp    = false;
+
 template<typename... Args>
 inline void fail_exit(const std::format_string<Args...>& fmt, Args... args) {
     std::string err_string =

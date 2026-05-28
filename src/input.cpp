@@ -8,6 +8,7 @@
 #include <hyprland/src/managers/input/InputManager.hpp>
 
 #include "config.hpp"
+#include "globals.hpp"
 #include "manager.hpp"
 #include "overview.hpp"
 
@@ -39,9 +40,11 @@ bool HTManager::start_window_drag() {
         cursor_view->layout->global_to_local_ws_unscaled(mouse_coords, workspace_id)
         + cursor_monitor->m_position;
 
+    ht_internal_warp = true;
     g_pPointerManager->warpTo(workspace_coords);
     g_pKeybindManager->changeMouseBindMode(MBIND_MOVE);
     g_pPointerManager->warpTo(mouse_coords);
+    ht_internal_warp = false;
 
     const SP<Layout::ITarget> target = g_layoutManager->dragController()->target();
     if (target == nullptr)
@@ -159,10 +162,16 @@ bool HTManager::end_window_drag() {
         cursor_view->layout->global_to_local_ws_unscaled(use_mouse_coords, cursor_workspace->m_id)
         + cursor_monitor->m_position;
 
+    // The warp lands in *real* workspace coordinates, which on screen overlaps
+    // some other thumbnail. Mark this as an internal warp so Phase 9's
+    // mouseMoveUnified hook doesn't interpret the warp as a hover and switch
+    // active workspaces away from cursor_workspace.
+    ht_internal_warp = true;
     g_pPointerManager->warpTo(workspace_coords);
     g_pInputManager->simulateMouseMovement();
     g_pKeybindManager->changeMouseBindMode(MBIND_INVALID);
     g_pPointerManager->warpTo(mouse_coords);
+    ht_internal_warp = false;
 
     // otherwise the window leaves blur (?) artifacts on all
     // workspaces

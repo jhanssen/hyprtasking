@@ -312,7 +312,12 @@ static void hook_mouse_move_unified(
     // workspace's thumbnail, change to that workspace (internal=true to skip
     // animations/focus changes). This makes hover-on-thumbnail effectively the
     // same as click-to-switch.
-    if (ht_manager != nullptr && !ht_refreshing_image) {
+    //
+    // ht_internal_warp suppresses this for warps the plugin itself initiates
+    // (e.g. drop cleanup in end_window_drag) — those warps land in real
+    // workspace coordinates and would otherwise be re-interpreted as hover
+    // events.
+    if (ht_manager != nullptr && !ht_refreshing_image && !ht_internal_warp) {
         const Vector2D   pos     = overridePos.value_or(g_pInputManager->getMouseCoordsInternal());
         const PHLMONITOR monitor = g_pCompositor->getMonitorFromVector(pos);
         const PHTVIEW    view    = monitor ? ht_manager->get_view_from_monitor(monitor) : nullptr;
