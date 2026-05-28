@@ -297,7 +297,6 @@ static void refresh_image_impl(
     // Save state we are about to mutate.
     const PHLWORKSPACE saved_active         = monitor->m_activeWorkspace;
     const PHLWORKSPACE saved_special        = monitor->m_activeSpecialWorkspace;
-    const bool         saved_block_feedback = g_pHyprRenderer->m_bBlockSurfaceFeedback;
     const bool         saved_active_visible = saved_active ? saved_active->m_visible : false;
 
     // Recursion guard: while set, our hooks pass through to original. This is
@@ -312,12 +311,17 @@ static void refresh_image_impl(
             monitor->m_activeWorkspace = saved_active;
             saved_active->m_visible    = saved_active_visible;
         }
-        monitor->m_activeSpecialWorkspace        = saved_special;
-        g_pHyprRenderer->m_bBlockSurfaceFeedback = saved_block_feedback;
-        ht_refreshing_image                      = saved_refreshing;
+        monitor->m_activeSpecialWorkspace = saved_special;
+        ht_refreshing_image               = saved_refreshing;
     });
 
-    g_pHyprRenderer->m_bBlockSurfaceFeedback = true;
+    // Note: we intentionally do NOT set m_bBlockSurfaceFeedback. Hyprexpo
+    // blocks feedback to avoid feedback loops, but the cost is that clients
+    // (kitty, GTK3 emacs, anything that gates timers on frame callbacks) stop
+    // responding to input and stop animating. Letting clients receive their
+    // normal frame callbacks fixes that; in practice the loop is naturally
+    // bounded by Hyprland's display refresh rate.
+
     if (saved_special)
         monitor->m_activeSpecialWorkspace.reset();
     if (saved_active)
