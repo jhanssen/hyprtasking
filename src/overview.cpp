@@ -4,6 +4,7 @@
 #include <hyprland/src/SharedDefs.hpp>
 #include <hyprland/src/desktop/DesktopTypes.hpp>
 #include <hyprland/src/macros.hpp>
+#include <hyprland/src/managers/EventManager.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/managers/cursor/CursorShapeOverrideController.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
@@ -70,6 +71,8 @@ void HTView::do_exit_behavior(bool exit_on_mouse) {
         return;
 
     monitor->changeWorkspace(workspace);
+    g_pEventManager->postEvent({"workspace", workspace->m_name});
+    g_pEventManager->postEvent({"workspacev2", std::to_string(workspace->m_id) + "," + workspace->m_name});
 }
 
 void HTView::show(bool recalculate) {
@@ -165,6 +168,8 @@ void HTView::move_id(WORKSPACEID ws_id, bool move_window) {
         return;
 
     monitor->changeWorkspace(other_workspace);
+    g_pEventManager->postEvent({"workspace", other_workspace->m_name});
+    g_pEventManager->postEvent({"workspacev2", std::to_string(other_workspace->m_id) + "," + other_workspace->m_name});
     if (move_window && should_move) {
         g_pCompositor->moveWindowToWorkspaceSafe(hovered_window, other_workspace);
     }
